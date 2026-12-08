@@ -6,9 +6,16 @@ draft** in the corpus frontmatter shape, ready to hand to the §C editor as its
 are all thin front-ends to `Extractor.extract`.
 
 Design notes:
-  - **Provider-agnostic.** `Extractor` is the seam. `ClaudeExtractor` is the only
-    implementation today; a future BYOK / local-model provider drops in here with
-    no importer changes (the model/key/base-url already live in `llm_config`).
+  - **Provider-agnostic.** `Extractor` is the seam, and there are two
+    implementations behind it, differing only in *how the model is paid for*:
+    `ClaudeExtractor` (the Anthropic API with the user's own key — BYOK) and
+    `ClaudeCliExtractor` (a logged-in `claude` CLI on this machine — a Claude
+    subscription). `RCM_LLM_PROVIDER` picks one; the importers never know which
+    they got. A local-model provider would drop in the same way.
+  - **Subscription auth is local-only, by necessity.** It lives in a machine's
+    keychain and is acquired interactively, so the hosted app can't borrow it —
+    see `llm_config`. The CLI provider is for tools run by the person whose
+    subscription it is; the server stays on the API provider.
   - **Structured, then rendered.** The model fills a typed `RecipeDraft` via the
     SDK's structured-output `messages.parse`; we then serialize that to markdown
     deterministically (`render_markdown`). Structured output is far more reliable
@@ -22,13 +29,15 @@ Design notes:
 from __future__ import annotations
 
 import base64
+import json
+import subprocess
 from dataclasses import dataclass
 from typing import Protocol
 
 import anthropic
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from _app.llm_config import LLMConfig, load_llm_config
+from _app.llm_config import LLMConfig, Provider, cli_available, load_llm_config
 
 # Output cap for a single recipe draft — generous for ingredients + method, far
 # below any timeout concern.
@@ -150,6 +159,158 @@ class ClaudeExtractor:
         return render_markdown(draft, source_url=source_url, source=source)
 
 
+def draft_json_schema() -> dict:
+    """The `RecipeDraft` shape as a JSON Schema, for providers that take one.
+
+    Derived from the model rather than hand-written, so the two providers can
+    never drift apart on what a draft is. Pydantic's dialect (``anyOf`` optional
+    unions, ``default``/``title`` keys) goes into the CLI's ``--json-schema``
+    verbatim — verified against claude 2.1.332.
+    """
+    return RecipeDraft.model_json_schema()
+
+
+@dataclass(frozen=True)
+class CliResult:
+    """What running the CLI produced. Mirrors the bit of `CompletedProcess` we use."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+class CliRunner(Protocol):
+    """Runs the CLI. Injected in tests so nothing shells out and CI stays offline."""
+
+    def __call__(self, argv: list[str], *, timeout: float) -> CliResult: ...
+
+
+def _run_cli(argv: list[str], *, timeout: float) -> CliResult:
+    """Default `CliRunner`: run the binary and capture its output.
+
+    `stdin` is closed deliberately. In print mode the CLI reads piped input if
+    there is any and waits a few seconds for it otherwise, so handing it a
+    closed stdin is what keeps a non-interactive extraction from stalling.
+    """
+    # argv is assembled in `_argv`, never from user input.
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    return CliResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+
+def _stderr_tail(stderr: str, limit: int = 300) -> str:
+    """Last of the CLI's stderr, for an error message a human can act on."""
+    text = " ".join(stderr.split())
+    return text[-limit:] if text else "(no stderr)"
+
+
+class ClaudeCliExtractor:
+    """`Extractor` backed by a logged-in `claude` CLI — the **subscription** path.
+
+    The CLI is driven in print mode with a JSON-Schema contract, which is the
+    structured-output equivalent of the API provider's `messages.parse`: the
+    reply is validated straight back into `RecipeDraft`, and the shared
+    `render_markdown` turns it into corpus markdown. Identical output shape to
+    the API provider; only the billing and the transport differ.
+
+    Text only. The API provider sends a photo as a base64 image block, but print
+    mode has no image input, so a photo here degrades to `ExtractionUnavailable`
+    rather than silently extracting from the prompt alone.
+    """
+
+    def __init__(self, config: LLMConfig, runner: CliRunner | None = None) -> None:
+        self._config = config
+        self._runner = runner or _run_cli
+
+    def _argv(self, text: str) -> list[str]:
+        """Build the CLI invocation.
+
+        The two safety flags are load-bearing and pinned by a test: this is an
+        extraction, so it has no business touching files, running commands, or
+        loading whoever's MCP servers happen to be configured on the machine.
+        """
+        return [
+            self._config.cli_binary,
+            "-p",
+            "--output-format",
+            "json",
+            "--json-schema",
+            json.dumps(draft_json_schema()),
+            "--model",
+            self._config.cli_model,
+            "--allowedTools",
+            "",
+            "--strict-mcp-config",
+            "--system-prompt",
+            EXTRACTION_PROMPT,
+            text,
+        ]
+
+    def extract(
+        self,
+        *,
+        text: str | None = None,
+        image: ImageInput | None = None,
+        source_url: str | None = None,
+        source: str | None = None,
+    ) -> str:
+        if text is None and image is None:
+            raise ValueError("extract() requires text or image")
+        if image is not None:
+            raise ExtractionUnavailable(
+                "the subscription (CLI) provider can't read photos — photo import needs "
+                "the API provider (RCM_LLM_PROVIDER=api with a key)"
+            )
+
+        binary = self._config.cli_binary
+        try:
+            result = self._runner(self._argv(text or ""), timeout=self._config.cli_timeout)
+        except FileNotFoundError as exc:
+            raise ExtractionUnavailable(f"`{binary}` isn't on PATH") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ExtractionUnavailable(
+                f"`{binary}` timed out after {self._config.cli_timeout:g}s"
+            ) from exc
+        except OSError as exc:  # couldn't spawn it at all
+            raise ExtractionUnavailable(f"couldn't run `{binary}`: {exc}") from exc
+
+        if result.returncode != 0:
+            raise ExtractionUnavailable(
+                f"`{binary}` exited {result.returncode}: {_stderr_tail(result.stderr)}"
+            )
+
+        try:
+            envelope = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise ExtractionUnavailable(f"`{binary}` returned no JSON envelope") from exc
+        if not isinstance(envelope, dict):
+            raise ExtractionUnavailable(f"`{binary}` returned an unexpected envelope")
+        if envelope.get("is_error"):
+            raise ExtractionUnavailable(
+                f"`{binary}` reported an error: {envelope.get('subtype') or 'unknown'}"
+            )
+
+        # `result` holds the model's JSON as a *string* — the CLI validates it
+        # against the schema, but it still has to be parsed on this side.
+        raw = envelope.get("result")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ExtractionUnavailable(f"`{binary}` returned no structured output")
+        try:
+            draft = RecipeDraft.model_validate_json(raw)
+        except ValidationError as exc:
+            raise ExtractionUnavailable(
+                f"`{binary}` output didn't match the draft schema: {exc}"
+            ) from exc
+
+        return render_markdown(draft, source_url=source_url, source=source)
+
+
 def _make_client(config: LLMConfig) -> anthropic.Anthropic:
     kwargs: dict = {"api_key": config.api_key}
     if config.base_url:
@@ -160,10 +321,22 @@ def _make_client(config: LLMConfig) -> anthropic.Anthropic:
 def get_extractor(
     config: LLMConfig | None = None,
     client: anthropic.Anthropic | None = None,
+    runner: CliRunner | None = None,
 ) -> Extractor:
-    """Return the configured extractor, or raise ExtractionUnavailable if no key
-    is set. The single entry point the importers call."""
+    """Return the configured extractor, or raise ExtractionUnavailable if the
+    selected provider isn't usable. The single entry point the importers call.
+
+    `client` (API) and `runner` (CLI) are the per-provider test seams; passing a
+    runner also skips the PATH check, since a stubbed runner needs no binary.
+    """
     config = config or load_llm_config()
+    if config.provider is Provider.CLI:
+        if runner is None and not cli_available(config):
+            raise ExtractionUnavailable(
+                f"`{config.cli_binary}` isn't on PATH — subscription extraction needs a "
+                "logged-in Claude Code install on this machine"
+            )
+        return ClaudeCliExtractor(config, runner=runner)
     if not config.configured:
         raise ExtractionUnavailable("LLM extraction is not configured (no API key)")
     return ClaudeExtractor(config, client=client)

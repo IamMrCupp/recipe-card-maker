@@ -16,6 +16,10 @@ _app/var/
 # materializes downsized web copies into a committed images/ dir instead.
 _media/
 
+# AI-assisted creation drafts (`python -m _app.assist draft`). Unreviewed model
+# output staged for a human to read before `push` — never corpus content.
+_drafts/
+
 # Editor / OS cruft
 .vscode/
 .idea/
