@@ -51,7 +51,7 @@ from _app.schemas import (
 )
 from _app.social_import import import_social
 from _app.sqlite_store import SQLiteRecipeStore
-from _app.storage import RecipeStore
+from _app.storage import RecipeStore, derive_rel_path
 from _app.web_fetch import FetchError, UnsafeURL
 from _app.web_import import ImportUnavailable, import_website
 
@@ -98,15 +98,6 @@ def _validated_recipe(markdown: str) -> Recipe:
             detail="recipe needs a title (a frontmatter `title:` or an `# H1` heading)",
         )
     return recipe
-
-
-def _derive_rel_path(recipe: Recipe, category_override: str | None) -> str | None:
-    """Corpus location for a new recipe: <category>/<slug>.md, or None if uncategorized."""
-    category = category_override
-    if not category:
-        meta_cat = recipe.meta.get("category")
-        category = meta_cat if isinstance(meta_cat, str) and meta_cat else None
-    return f"{category}/{recipe.slug}.md" if category else None
 
 
 def _build_pdf_response(
@@ -185,7 +176,7 @@ def create_app(
     @api.post("/recipes", response_model=RecipeDetail, status_code=201)
     def create_recipe(store: StoreDep, body: RecipeCreate):
         recipe = _validated_recipe(body.markdown)
-        rel_path = _derive_rel_path(recipe, body.category)
+        rel_path = derive_rel_path(recipe, body.category)
         # Provenance URL is canonical in the markdown frontmatter (importers write
         # it there); surface it onto the queryable DB column at create time.
         source_url = recipe.meta.get("source_url") or None

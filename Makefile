@@ -13,6 +13,8 @@
 # `make web-install` -> install the PWA frontend's npm deps (_web/)
 # `make web-build`   -> build the PWA frontend (FastAPI serves _web/build)
 # `make web-dev`     -> run the SvelteKit dev server (proxies /api to the backend)
+# `make assist-draft URL=<url>|FILE=<path>|TEXT=<text>` -> AI-draft a recipe to a file
+# `make assist-push DRAFT=<path>` -> create the recipe from a reviewed draft
 
 PYTHON ?= python3
 NPM    ?= npm
@@ -25,7 +27,7 @@ PORT   ?= 8000
 RECIPES := $(shell find . -name '*.md' -not -path './_*' -not -name 'README.md')
 
 .PHONY: all pdfs readme clean check new lint test serve import-corpus export-corpus \
-        web-install web-build web-dev
+        web-install web-build web-dev assist-draft assist-push
 
 all: pdfs readme
 
@@ -81,6 +83,33 @@ web-build:
 web-dev:
 	@echo "==> Starting SvelteKit dev server (proxies /api to http://$(HOST):$(PORT))"
 	@cd $(WEB) && $(NPM) run dev
+
+# AI-assisted creation (§4, issue #50). Two steps on purpose: `draft` writes a
+# markdown file and nothing else, you read and fix it, then `push` creates the
+# recipe. Needs a logged-in `claude` CLI (subscription) or RCM_LLM_API_KEY (BYOK).
+#   make assist-draft URL=https://example.com/tart
+#   make assist-draft FILE=pasted-page.txt SOURCE_URL=https://example.com/tart
+#   make assist-draft TEXT="200g flour, 2 eggs, ..."
+ASSIST_SRC_URL := $(if $(SOURCE_URL),--source-url "$(SOURCE_URL)",)
+
+assist-draft:
+	@if [ -n "$(URL)" ]; then \
+		$(PYTHON) -m _app.assist draft --url "$(URL)" $(ASSIST_SRC_URL); \
+	elif [ -n "$(FILE)" ]; then \
+		$(PYTHON) -m _app.assist draft --file "$(FILE)" $(ASSIST_SRC_URL); \
+	elif [ -n "$(TEXT)" ]; then \
+		$(PYTHON) -m _app.assist draft --text "$(TEXT)" $(ASSIST_SRC_URL); \
+	else \
+		echo "Usage: make assist-draft URL=<url> | FILE=<path> | TEXT=<text>"; exit 1; \
+	fi
+
+# `make assist-push DRAFT=_drafts/plum_galette.md [CAT=tarts] [API_URL=https://...]`
+assist-push:
+	@if [ -z "$(DRAFT)" ]; then \
+		echo "Usage: make assist-push DRAFT=<path> [CAT=<category>] [API_URL=<base-url>]"; exit 1; \
+	fi
+	@$(PYTHON) -m _app.assist push $(DRAFT) \
+		$(if $(CAT),--category $(CAT),) $(if $(API_URL),--api-url $(API_URL),)
 
 # Scaffold a new recipe: `make new NAME=peach_galette CAT=pastries`
 new:

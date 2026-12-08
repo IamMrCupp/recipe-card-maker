@@ -31,6 +31,7 @@ class Provenance(str, Enum):
     PHOTO = "photo"
     SOCIAL = "social"
     IMPORT = "import"  # bulk-imported from the existing markdown corpus (§3.A.3)
+    ASSISTED = "assisted"  # AI-drafted, human-confirmed via `python -m _app.assist`
 
 
 @dataclass
@@ -63,6 +64,20 @@ class StoredRecipe:
     @property
     def tags(self) -> list[str]:
         return normalize_tags(self.recipe.meta.get("tags"))
+
+
+def derive_rel_path(recipe: Recipe, category_override: str | None = None) -> str | None:
+    """Corpus location for a new recipe: ``<category>/<slug>.md``, or None if
+    uncategorized. The explicit category wins over the frontmatter one.
+
+    Shared by the write API and the assisted-creation CLI so a recipe lands in
+    the same place whichever door it came through.
+    """
+    category = category_override
+    if not category:
+        meta_cat = recipe.meta.get("category")
+        category = meta_cat if isinstance(meta_cat, str) and meta_cat else None
+    return f"{category}/{recipe.slug}.md" if category else None
 
 
 def normalize_tags(raw: object) -> list[str]:
