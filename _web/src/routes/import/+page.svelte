@@ -49,7 +49,15 @@
 			</button>
 			<a class="cancel" href="/new">Enter by hand instead</a>
 		</div>
-		{#if error}<p class="error">{error}</p>{/if}
+		{#if error}
+			<p class="error">{error}</p>
+			<p class="hint">
+				Some sites refuse automated fetches. Open the page, copy the recipe text, then
+				<a href={`/import/social?source_url=${encodeURIComponent(url.trim())}`}>
+					paste it instead</a
+				> — the source URL comes along.
+			</p>
+		{/if}
 	</form>
 {:else}
 	<p class="hint">Review the draft, fill any blanks, then save.</p>

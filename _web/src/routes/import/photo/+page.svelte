@@ -2,10 +2,13 @@
 	import { onMount } from 'svelte';
 	import Editor from '$lib/Editor.svelte';
 	import { importPhoto, importCapabilities } from '$lib/api';
+	import { assistStatus, hasKey } from '$lib/byok';
 
 	// Capture or upload a photo → extract a draft → hand to the shared editor.
-	// Photo import is LLM-only, so we gate the form on capabilities.
-	let available = $state(/** @type {boolean | null} */ (null)); // null = checking
+	// Photo import is LLM-only, so we gate the form: the server reports what it
+	// can do unaided and whether it takes our own key (BYOK, #52), and only this
+	// browser knows whether a key is stored.
+	let status = $state(/** @type {'checking'|'ready'|'needs-key'|'unsupported'} */ ('checking'));
 	let file = $state(/** @type {File | null} */ (null));
 	let busy = $state(false);
 	let error = $state('');
@@ -13,10 +16,9 @@
 
 	onMount(async () => {
 		try {
-			const caps = await importCapabilities();
-			available = caps.llm_extraction;
+			status = assistStatus(await importCapabilities(), hasKey());
 		} catch {
-			available = false;
+			status = 'unsupported';
 		}
 	});
 
@@ -48,11 +50,16 @@
 {#if draft !== null}
 	<p class="hint">Review the draft, fill any blanks, then save. The photo will be attached.</p>
 	<Editor mode="create" initialMarkdown={draft} source="photo" pendingImage={file} />
-{:else if available === false}
+{:else if status === 'needs-key'}
+	<p class="hint">
+		Reading a photo needs an AI key. <a href="/settings">Add your API key</a> — it stays in this
+		browser — or <a href="/new">enter the recipe by hand</a>.
+	</p>
+{:else if status === 'unsupported'}
 	<p class="hint">
 		AI photo import isn't configured on this server. <a href="/new">Enter by hand</a> instead.
 	</p>
-{:else if available === null}
+{:else if status === 'checking'}
 	<p class="hint">Checking…</p>
 {:else}
 	<form

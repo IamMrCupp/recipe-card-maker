@@ -29,14 +29,17 @@ from typing import Annotated
 
 import make_cards_pdf
 import make_full_pdf
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 from recipe_parser import Recipe, parse_recipe_text
 
 from _app import auth
 from _app.blob_store import BlobStore
-from _app.llm_config import extraction_available
+from _app.byok import HEADER_NAME as BYOK_HEADER
+from _app.byok import InvalidKey, validate_key_shape
+from _app.extraction import Extractor, get_extractor
+from _app.llm_config import byok_accepted, extraction_available, load_llm_config, with_api_key
 from _app.photo_import import IMAGE_TYPES, MAX_IMAGE_BYTES, import_photo
 from _app.schemas import (
     ImportCapabilities,
@@ -54,6 +57,42 @@ from _app.sqlite_store import SQLiteRecipeStore
 from _app.storage import RecipeStore, derive_rel_path
 from _app.web_fetch import FetchError, UnsafeURL
 from _app.web_import import ImportUnavailable, import_website
+
+
+def byok_extractor(
+    byok_key: Annotated[str | None, Header(alias=BYOK_HEADER)] = None,
+) -> Callable[[], Extractor]:
+    """Per-request extractor factory, honouring a caller-supplied API key.
+
+    The hosted app can't borrow a Claude subscription, so assisted import there
+    runs on the caller's own key (see `_app/byok.py`). Precedence is **request
+    header > deployment config**: a caller's key wins over `RCM_LLM_API_KEY`.
+
+    Without the header this is exactly today's behaviour — `get_extractor()` on
+    the server's own config, which still degrades to `ExtractionUnavailable` when
+    nothing is configured. The config copy is per-request, so two callers' keys
+    can never cross.
+    """
+    if byok_key is None:
+        return get_extractor
+    config = load_llm_config()
+    if not byok_accepted(config):
+        # The `cli` provider authenticates as whoever is logged into the local
+        # CLI; someone else's key is not usable and will not be passed on. Say so
+        # plainly rather than ignoring it — the caller should stop sending it.
+        raise HTTPException(
+            status_code=400,
+            detail="this server doesn't accept a caller-supplied API key",
+        )
+    try:
+        key = validate_key_shape(byok_key)
+    except InvalidKey as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    byok_config = with_api_key(config, key)
+    return lambda: get_extractor(config=byok_config)
+
+
+ExtractorDep = Annotated[Callable[[], Extractor], Depends(byok_extractor)]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_BUILD_DIR = (REPO_ROOT / "_web" / "build").resolve()
@@ -239,12 +278,22 @@ def create_app(
 
     @api.get("/import/capabilities", response_model=ImportCapabilities)
     def import_capabilities():
-        """What smart import can offer right now. The frontend gates the photo
-        entry on this (photo import is LLM-only — useless without a key)."""
-        return ImportCapabilities(llm_extraction=extraction_available())
+        """What smart import can offer right now. The frontend gates the
+        LLM-only entries (photo, paste) on this.
+
+        Two separate answers, because the server can't see the caller's browser:
+        `llm_extraction` is what it can do unaided, `byok` is whether it will use
+        a key the caller supplies. The client combines them —
+        `llm_extraction || (byok && hasLocalKey())`.
+        """
+        config = load_llm_config()
+        return ImportCapabilities(
+            llm_extraction=extraction_available(config),
+            byok=byok_accepted(config),
+        )
 
     @api.post("/import/photo", response_model=ImportDraft)
-    async def import_from_photo(file: UploadFile):
+    async def import_from_photo(file: UploadFile, extractor: ExtractorDep):
         """Turn an uploaded image into an unsaved markdown draft via the §D.1
         vision path. LLM-only — no structural fallback. Image is discarded after."""
         if file.content_type not in IMAGE_TYPES:
@@ -254,19 +303,21 @@ def create_app(
             raise HTTPException(status_code=413, detail="image too large")
         try:
             # Blocking HTTP call to the model — offload off the event loop.
-            markdown = await run_in_threadpool(import_photo, data, file.content_type)
+            markdown = await run_in_threadpool(
+                import_photo, data, file.content_type, extractor_factory=extractor
+            )
             return ImportDraft(markdown=markdown)
         except ImportUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @api.post("/import/website", response_model=ImportDraft)
-    def import_from_website(body: WebsiteImportRequest):
+    def import_from_website(body: WebsiteImportRequest, extractor: ExtractorDep):
         """Turn a URL into an unsaved markdown draft. Structural parse first,
         LLM fallback second — see _app/web_import. Nothing is persisted."""
         if not body.url.strip():
             raise HTTPException(status_code=422, detail="url is empty")
         try:
-            return ImportDraft(markdown=import_website(body.url))
+            return ImportDraft(markdown=import_website(body.url, extractor_factory=extractor))
         except UnsafeURL as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FetchError as exc:
@@ -275,13 +326,23 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @api.post("/import/social", response_model=ImportDraft)
-    def import_from_social(body: SocialImportRequest):
+    def import_from_social(body: SocialImportRequest, extractor: ExtractorDep):
         """Turn pasted caption/post text into an unsaved markdown draft via the
-        §D.1 text path. Paste-only, LLM-only — no fetch, no fallback."""
+        §D.1 text path. Paste-only, LLM-only — no fetch, no fallback.
+
+        `source_url` is optional provenance for the blocked-site handoff: when a
+        URL import fails on bot mitigation the user pastes the page text here,
+        and the recipe should still record where it came from."""
         if not body.text.strip():
             raise HTTPException(status_code=422, detail="text is empty")
         try:
-            return ImportDraft(markdown=import_social(body.text))
+            return ImportDraft(
+                markdown=import_social(
+                    body.text,
+                    source_url=body.source_url,
+                    extractor_factory=extractor,
+                )
+            )
         except ImportUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

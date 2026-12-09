@@ -58,7 +58,7 @@ def client(tmp_path):
 
 
 def test_route_social_happy_path(client, monkeypatch):
-    monkeypatch.setattr(main_mod, "import_social", lambda text: f"# {text[:5]}\n")
+    monkeypatch.setattr(main_mod, "import_social", lambda text, **_kw: f"# {text[:5]}\n")
     resp = client.post("/api/import/social", json={"text": CAPTION})
     assert resp.status_code == 200
     assert resp.json()["markdown"] == "# Best \n"
@@ -69,7 +69,7 @@ def test_route_social_empty_text_422(client):
 
 
 def test_route_social_unavailable_503(client, monkeypatch):
-    def _raise(text):
+    def _raise(text, **_kw):
         raise ImportUnavailable("enter by hand")
 
     monkeypatch.setattr(main_mod, "import_social", _raise)

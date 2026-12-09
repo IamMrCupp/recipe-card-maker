@@ -61,7 +61,7 @@ def client(tmp_path):
 
 
 def test_route_photo_happy_path(client, monkeypatch):
-    monkeypatch.setattr(main_mod, "import_photo", lambda data, mt: f"# from {mt}\n")
+    monkeypatch.setattr(main_mod, "import_photo", lambda data, mt, **_kw: f"# from {mt}\n")
     resp = client.post("/api/import/photo", files={"file": ("r.jpg", TINY_PNG, "image/jpeg")})
     assert resp.status_code == 200
     assert resp.json()["markdown"] == "# from image/jpeg\n"
@@ -81,7 +81,7 @@ def test_route_photo_rejects_oversize(client, monkeypatch):
 
 
 def test_route_photo_unavailable_503(client, monkeypatch):
-    def _raise(data, mt):
+    def _raise(data, mt, **_kw):
         raise ImportUnavailable("enter by hand")
 
     monkeypatch.setattr(main_mod, "import_photo", _raise)
@@ -92,7 +92,8 @@ def test_route_photo_unavailable_503(client, monkeypatch):
 
 @pytest.mark.parametrize("flag", [True, False])
 def test_capabilities_reflects_extraction_available(client, monkeypatch, flag):
-    monkeypatch.setattr(main_mod, "extraction_available", lambda: flag)
+    monkeypatch.setattr(main_mod, "extraction_available", lambda _config=None: flag)
+    monkeypatch.setattr(main_mod, "byok_accepted", lambda _config=None: True)
     resp = client.get("/api/import/capabilities")
     assert resp.status_code == 200
-    assert resp.json() == {"llm_extraction": flag}
+    assert resp.json() == {"llm_extraction": flag, "byok": True}

@@ -37,6 +37,7 @@ from typing import Protocol
 import anthropic
 from pydantic import BaseModel, Field, ValidationError
 
+from _app.byok import redact
 from _app.llm_config import LLMConfig, Provider, cli_available, load_llm_config
 
 # Output cap for a single recipe draft — generous for ingredients + method, far
@@ -151,7 +152,11 @@ class ClaudeExtractor:
                 output_format=RecipeDraft,
             )
         except anthropic.APIError as exc:  # connection / timeout / auth / status
-            raise ExtractionUnavailable(f"extraction failed: {exc}") from exc
+            # The SDK may quote the failed request, and this message becomes a
+            # 503 body. With BYOK the key in `config` belongs to the caller —
+            # redact before it can reach a response or a log line.
+            detail = redact(exc, self._config.api_key)
+            raise ExtractionUnavailable(f"extraction failed: {detail}") from exc
 
         draft = resp.parsed_output
         if draft is None:

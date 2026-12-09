@@ -33,6 +33,7 @@
 	<a class="new" href="/import">Import from URL</a>
 	<a class="new" href="/import/photo">Import from photo</a>
 	<a class="new" href="/import/social">Import from paste</a>
+	<a class="plain" href="/settings">AI import key</a>
 </div>
 
 <form
@@ -73,8 +74,19 @@
 <style>
 	.toolbar {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: flex-end;
+		/* A flex container swallows the whitespace between items, so the entries
+		   need an explicit gap — with five of them they were otherwise flush. */
+		gap: 0.5rem;
 		margin-bottom: 0.75rem;
+	}
+	/* The key page is setup, not an action — a plain link, not another button. */
+	.plain {
+		align-self: center;
+		text-decoration: none;
+		color: var(--muted);
+		padding: 0.4rem 0;
 	}
 	.new {
 		text-decoration: none;

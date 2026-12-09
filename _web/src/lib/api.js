@@ -1,4 +1,10 @@
 // Thin client for the FastAPI JSON API (served same-origin under /api).
+//
+// Every request here is same-origin by construction (`/api…`), which is what
+// makes it safe to attach the user's own Anthropic key to the assisted-import
+// calls (issue #52) — it never leaves this app for a third party.
+
+import { keyHeaders } from '$lib/byok';
 
 /** @param {string} path */
 async function get(path) {
@@ -27,11 +33,12 @@ function redirectOn401(res) {
  * @param {string} method
  * @param {string} path
  * @param {unknown} [body]
+ * @param {Record<string, string>} [headers] extra headers (e.g. the BYOK key)
  */
-async function send(method, path, body) {
+async function send(method, path, body, headers = {}) {
 	const res = await fetch(`/api${path}`, {
 		method,
-		headers: { 'content-type': 'application/json' },
+		headers: { 'content-type': 'application/json', ...headers },
 		body: body === undefined ? undefined : JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -53,11 +60,12 @@ async function send(method, path, body) {
  * browser sets the multipart boundary itself. Unwraps the server's error detail.
  * @param {string} path
  * @param {File} file
+ * @param {Record<string, string>} [headers] extra headers (e.g. the BYOK key)
  */
-async function postFile(path, file) {
+async function postFile(path, file, headers = {}) {
 	const body = new FormData();
 	body.append('file', file);
-	const res = await fetch(`/api${path}`, { method: 'POST', body });
+	const res = await fetch(`/api${path}`, { method: 'POST', body, headers });
 	if (!res.ok) {
 		if (redirectOn401(res)) return new Promise(() => {}); // navigation takes over
 		let detail = `${res.status} ${res.statusText}`;
@@ -112,22 +120,30 @@ export function createRecipe(markdown, opts = {}) {
  * @returns {Promise<{ markdown: string }>}
  */
 export function importWebsite(url) {
-	return send('POST', '/import/website', { url });
+	return send('POST', '/import/website', { url }, keyHeaders());
 }
 
 /**
  * Import a recipe from pasted text (§3.D.4). Returns an unsaved draft `{ markdown }`
  * for the editor; throws with the server's message on failure.
+ *
+ * `sourceUrl` is optional provenance for the blocked-site handoff: a page the
+ * fetcher can't reach gets pasted here, and the draft should still say where it
+ * came from.
  * @param {string} text
+ * @param {string} [sourceUrl]
  * @returns {Promise<{ markdown: string }>}
  */
-export function importSocial(text) {
-	return send('POST', '/import/social', { text });
+export function importSocial(text, sourceUrl) {
+	const body = sourceUrl ? { text, source_url: sourceUrl } : { text };
+	return send('POST', '/import/social', body, keyHeaders());
 }
 
 /**
- * What smart import can offer (§3.D.3) — gate UI on this.
- * @returns {Promise<{ llm_extraction: boolean }>}
+ * What smart import can offer (§3.D.3) — gate UI on this. `llm_extraction` is
+ * what the server can do unaided; `byok` is whether it accepts the caller's own
+ * key. Combine them with `assistStatus()` from `$lib/byok`.
+ * @returns {Promise<{ llm_extraction: boolean, byok: boolean }>}
  */
 export function importCapabilities() {
 	return get('/import/capabilities');
@@ -140,7 +156,7 @@ export function importCapabilities() {
  * @returns {Promise<{ markdown: string }>}
  */
 export function importPhoto(file) {
-	return postFile('/import/photo', file);
+	return postFile('/import/photo', file, keyHeaders());
 }
 
 /**
