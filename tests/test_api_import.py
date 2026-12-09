@@ -314,19 +314,19 @@ def test_route_maps_exceptions(client, monkeypatch):
     from _app.web_fetch import FetchError
 
     monkeypatch.setattr(
-        main, "import_website", lambda url: (_ for _ in ()).throw(UnsafeURL("nope"))
+        main, "import_website", lambda url, **_kw: (_ for _ in ()).throw(UnsafeURL("nope"))
     )
     assert client.post("/api/import/website", json={"url": "http://x/r"}).status_code == 400
 
     monkeypatch.setattr(
-        main, "import_website", lambda url: (_ for _ in ()).throw(FetchError("boom"))
+        main, "import_website", lambda url, **_kw: (_ for _ in ()).throw(FetchError("boom"))
     )
     assert client.post("/api/import/website", json={"url": "http://x/r"}).status_code == 502
 
     monkeypatch.setattr(
         main,
         "import_website",
-        lambda url: (_ for _ in ()).throw(web_import.ImportUnavailable("hand")),
+        lambda url, **_kw: (_ for _ in ()).throw(web_import.ImportUnavailable("hand")),
     )
     assert client.post("/api/import/website", json={"url": "http://x/r"}).status_code == 503
 

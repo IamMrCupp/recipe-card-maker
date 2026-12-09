@@ -41,6 +41,10 @@ class SocialImportRequest(BaseModel):
     """Request body for importing a recipe from pasted text (§3.D.4)."""
 
     text: str
+    #: Optional provenance for the blocked-site handoff — when a URL import is
+    #: refused by bot mitigation, the user pastes the page text here and we still
+    #: want the recipe to record where it came from.
+    source_url: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -58,7 +62,13 @@ class ImportDraft(BaseModel):
 class ImportCapabilities(BaseModel):
     """What smart import can offer, so the frontend can gate entries (§3.D.3)."""
 
+    #: The server can extract unaided — a server-side key, or the `cli` provider
+    #: on a local machine.
     llm_extraction: bool
+    #: The server will use a key the caller supplies per request (BYOK, issue
+    #: #52). False for the `cli` provider, which can't use someone else's key.
+    #: Availability for a given client is `llm_extraction or (byok and has_key)`.
+    byok: bool = False
 
 
 class SectionOut(BaseModel):

@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 DEFAULT_TEXT_MODEL = "claude-haiku-4-5"
@@ -129,12 +129,37 @@ def cli_available(config: LLMConfig) -> bool:
     return shutil.which(config.cli_binary) is not None
 
 
-def extraction_available() -> bool:
-    """Whether smart import can be offered. Importers and the UI gate on this.
+def extraction_available(config: LLMConfig | None = None) -> bool:
+    """Whether smart import can be offered **with no help from the caller**.
+    Importers and the UI gate on this.
 
-    Provider-aware: the API path needs a key, the CLI path needs a binary.
+    Provider-aware: the API path needs a key, the CLI path needs a binary. A
+    caller-supplied BYOK key is deliberately not considered here — the server
+    can't know whether a browser is holding one, so `byok_accepted()` reports
+    what the server *accepts* and the client combines the two.
     """
-    config = load_llm_config()
+    config = config or load_llm_config()
     if config.provider is Provider.CLI:
         return cli_available(config)
     return config.configured
+
+
+def byok_accepted(config: LLMConfig | None = None) -> bool:
+    """Whether this server will use a key the caller supplies per request.
+
+    True only for the API provider. A caller's `sk-ant-` key means nothing to the
+    subscription provider, which authenticates as whoever is logged into the
+    local `claude` CLI — and handing someone else's credential to a subprocess is
+    not a thing we do. So the CLI provider refuses BYOK outright.
+    """
+    config = config or load_llm_config()
+    return config.provider is Provider.API
+
+
+def with_api_key(config: LLMConfig, api_key: str) -> LLMConfig:
+    """`config` with the API key swapped for a caller-supplied one.
+
+    `LLMConfig` is frozen, so this is a copy — the process-wide config is never
+    mutated by a request, and two concurrent requests can't see each other's key.
+    """
+    return replace(config, api_key=api_key)

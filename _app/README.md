@@ -117,3 +117,82 @@ suite needs no `claude` binary, no API key and no network. The built argv is
 pinned by a test: an extraction runs with `--allowedTools ""` and
 `--strict-mcp-config`, and if a future CLI renames those flags the test fails
 rather than the provider silently running with tools enabled.
+
+---
+
+## BYOK assisted import in the web UI (issue #52)
+
+The hosted app can't borrow a subscription, so on `recipes.mrcupp.com` the
+assisted paths run on **the caller's own Anthropic API key**.
+
+### The key is never stored server-side
+
+It lives in the browser (`localStorage`, `_web/src/lib/byok.js`) and rides the
+`X-Anthropic-Api-Key` header on the three LLM-backed import requests — same
+origin, over the channel the caller already authenticated on. The server holds it
+for the life of one request.
+
+Not a style preference; two concrete reasons:
+
+- **There is no user to store it against.** 4α auth is a single shared password
+  plus a static bearer. Per-user key storage means inventing a user model first.
+- **The nightly backup would carry it off-box.** `recipe-box-backup` copies the
+  SQLite file to NFS every night. A stored key would be in those copies, in the
+  disaster-recovery path, and in any future corpus export — and encrypting it
+  would mean a second secret with its own rotation story.
+
+`_app/byok.py` is the whole of the server's involvement: name the header, check
+the key's shape, and keep it out of logs and bodies. The deployment-wide
+`RCM_LLM_API_KEY` still works and still wins nothing — **precedence is request
+header > server env**, so a caller's key overrides the deployment's.
+
+### Capabilities became two questions
+
+The server can't see the caller's browser, so it stops trying to answer the whole
+question:
+
+```json
+{ "llm_extraction": false, "byok": true }
+```
+
+| Field | Means |
+|---|---|
+| `llm_extraction` | the server can extract **unaided** — a server-side key, or the `cli` provider on a local machine. Unchanged from before, so pre-#52 clients still work |
+| `byok` | the server will use a key the caller supplies. **False for the `cli` provider**, which authenticates as whoever is logged into the local CLI — someone else's key is useless to it and is never handed to a subprocess |
+
+The client combines them (`assistStatus()` in `_web/src/lib/byok.js`):
+`llm_extraction || (byok && hasLocalKey())`. A `byok` server with no local key
+shows "add your API key"; a non-`byok` server shows today's "not configured on
+this server". Either way "enter it by hand" stays one click away.
+
+A key sent to a server that doesn't accept one is a **400**, not a silent
+discard — the caller should stop sending it.
+
+### The review gap didn't move
+
+All three import routes already return an **unsaved** draft that opens in the
+hand-entry editor, and saving is a human pressing Save. BYOK unlocks those
+routes; it adds no new write path and no one-click "AI creates recipe". The CLI's
+`draft`/`push` gap and the UI's fetch/Save gap are the same gap.
+
+### Blocked-site handoff
+
+URL import still can't reach Cloudflare-challenge sites. On any failure the page
+now offers *"paste it instead"*, linking to
+`/import/social?source_url=<the url>`; `POST /api/import/social` takes an optional
+`source_url` so a recipe that arrived by paste still records where it came from.
+Same move as the CLI's `assist draft --file page.txt --source-url <url>`.
+
+### Tests
+
+`tests/test_byok.py` (shape validation, redaction, config copying),
+`tests/test_api_byok.py` (the header at the route boundary, capabilities, the
+rejections, provenance) and `_web/tests/byok.test.js` (key custody, masking, the
+gating rule). No live model, no network, and **no real key in any fixture** — the
+fake is an obvious `sk-ant-…TEST` string. Two tests exist specifically to keep a
+key out of a response body: one at the SDK boundary and one through the real
+route.
+
+**Not verified live.** The hosted BYOK path still needs Anthropic API billing
+(separate from a Max subscription), which is the same block that parked the
+original live-LLM leg. The `cli` provider remains the live-verified one.
